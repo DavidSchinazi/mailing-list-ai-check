@@ -18,6 +18,7 @@ Guidance for Claude Code when working in this repository.
     (<https://github.com/JayDaley/email-reply-extractor>), extracted from this
     codebase in v1.15.5 — see "Extraction version" below
   - `pangram.py` — Pangram AI-detection API client
+  - `subjects.py` — subject normalization for the Threads pane (`thread_key`)
   - `cli.py` — the CLI entry points (pull / extract / score)
   - `webapp/` — Flask API and built-dashboard serving
 - `frontend/` — Vue 3 + Vite dashboard (`make build` emits `frontend/dist`)
@@ -83,7 +84,7 @@ them, and what depends on them.
 ## Versioning
 
 The app uses [semantic versioning](https://semver.org/); the current version is
-**1.25.0**. The single source of truth is `mailing_list_ai_check.__version__`
+**1.26.0**. The single source of truth is `mailing_list_ai_check.__version__`
 (in `__init__.py`); `pyproject.toml` reads it dynamically, so the two never
 drift.
 
@@ -212,6 +213,21 @@ re-checks such verdicts.
 - `extractions.part_starts` NULL means the row predates boundaries; a
   re-derivation fills it. Any code path that writes extraction text must
   also write `part_starts`.
+
+## Subject threads
+
+`messages.thread_key` (migration 020) holds `subjects.thread_key(subject)`: the
+subject with reply/forward prefixes and leading `[tag]`s removed, case-folded;
+`""` when nothing is left. It drives the Threads pane, the `thread` message
+filter and the `thread` scope of `Store.sender_rows`.
+
+- Every insert path computes it (`Store.upsert_message`, the importer).
+  `Store.sync_thread_keys`, run on every open, fills any NULL key, so a new
+  insert path that forgets it is still covered on the next open.
+- Changing what `normalize_subject` returns requires bumping
+  `subjects.THREAD_KEY_VERSION`; the next open recomputes every stored key
+  (the version applied is the `thread_key_version` key in `app_settings`).
+  That changes stored data, so it is a **minor** app bump.
 
 ## Changelog — maintain it
 

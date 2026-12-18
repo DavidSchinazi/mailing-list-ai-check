@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .subjects import THREAD_KEY_VERSION, normalize_subject, thread_key
 from email_reply_extractor import EXTRACTION_VERSION
 
 log = logging.getLogger(__name__)
@@ -130,6 +131,10 @@ SETTING_PANGRAM_NOTICE = "pangram_upgrade_notice"
 #: :func:`mailing_list_ai_check.staleness.refresh_for_new_parents`). Written by
 #: the pipeline, not chosen by a user.
 SETTING_PARENT_CHECK_MESSAGE_ID = "parent_check_message_id"
+#: ``app_settings`` key holding the :data:`~mailing_list_ai_check.subjects.THREAD_KEY_VERSION`
+#: the stored ``messages.thread_key`` values were last computed with (see
+#: :meth:`Store.sync_thread_keys`). Written by the store, not chosen by a user.
+SETTING_THREAD_KEY_VERSION = "thread_key_version"
 
 
 # --- Schema migrations --------------------------------------------------------
@@ -473,6 +478,21 @@ ALTER TABLE scores ADD COLUMN part_check_status TEXT
 ALTER TABLE scores ADD COLUMN part_check TEXT;
 """
 
+# Subject threads (v1.26.0).
+#
+# - messages.thread_key: the case-folded subject with reply/forward prefixes and
+#   list tags removed (subjects.thread_key), the grouping key of the Threads
+#   pane and the ``thread`` message filter. "" for a message with no subject
+#   left after normalization. Computed in Python, so the column is added NULL
+#   here and filled by Store.sync_thread_keys on the same open.
+# - The index serves the thread filter, the per-thread aggregates and the
+#   list-scoped variant of both.
+_MIGRATION_020 = """
+ALTER TABLE messages ADD COLUMN thread_key TEXT;
+
+CREATE INDEX idx_messages_thread_key ON messages(thread_key, list_id);
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_001),
     (2, _MIGRATION_002),
@@ -493,6 +513,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (17, _MIGRATION_017),
     (18, _MIGRATION_018),
     (19, _MIGRATION_019),
+    (20, _MIGRATION_020),
 ]
 
 #: The migrations whose backfill runs in Python (see :meth:`Store.__init__`).
@@ -834,6 +855,7 @@ class MessageFilters:
     has_score: bool | None = None
     cpm_min: float | None = None
     cpm_max: float | None = None
+    thread: str | None = None
     page: int = 1
     per_page: int = DEFAULT_PER_PAGE
     sort: str = "date"
@@ -1160,6 +1182,11 @@ def _build_message_where(f: MessageFilters) -> tuple[str, list[Any]]:
     if f.person_id is not None:
         clauses.append("a.person_id = ?")
         params.append(f.person_id)
+    if f.thread is not None:
+        # A thread is named by its key; a raw subject is normalized the same
+        # way, so either selects the thread.
+        clauses.append("m.thread_key = ?")
+        params.append(thread_key(f.thread))
     if f.date_from:
         clauses.append("m.date >= ?")
         params.append(f.date_from)
@@ -1253,6 +1280,7 @@ class Store:
         # migrations applies.
         if _TIMING_MIGRATIONS.intersection(applied):
             self.recompute_timing()
+        self.sync_thread_keys()
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -1522,8 +1550,9 @@ class Store:
         cur = self.conn.execute(
             "INSERT INTO messages("
             "message_id, list_id, address_id, subject, date, in_reply_to, raw_body, uid, "
-            "fetched_at, raw_html, pipeline_version, auto_generated, from_name, raw_headers"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "fetched_at, raw_html, pipeline_version, auto_generated, from_name, raw_headers, "
+            "thread_key"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(list_id, message_id) DO NOTHING",
             (
                 message_id,
@@ -1540,6 +1569,7 @@ class Store:
                 auto_generated,
                 from_name,
                 raw_headers,
+                thread_key(subject),
             ),
         )
         self.conn.commit()
@@ -2320,6 +2350,62 @@ class Store:
         )
         self.conn.commit()
 
+    # -- subject threads ------------------------------------------------------
+
+    def sync_thread_keys(self) -> int:
+        """Bring ``messages.thread_key`` up to date; return the rows written.
+
+        Every key is recomputed when the stored
+        :data:`SETTING_THREAD_KEY_VERSION` differs from the running
+        :data:`~mailing_list_ai_check.subjects.THREAD_KEY_VERSION` (the first
+        open after migration 020, or after the normalization rule changed);
+        otherwise only rows whose key is NULL are filled, which covers any code
+        path that inserts a message without computing one. Called on every
+        open, so the everyday case is two indexed reads and no write. The work
+        runs inside ``BEGIN IMMEDIATE`` and re-reads its condition under the
+        lock, so concurrent opens of a database needing the backfill perform it
+        once.
+        """
+        current = str(THREAD_KEY_VERSION)
+
+        def pending() -> tuple[bool, bool]:
+            stale = self.get_setting(SETTING_THREAD_KEY_VERSION) != current
+            missing = (
+                self.conn.execute(
+                    "SELECT 1 FROM messages WHERE thread_key IS NULL LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            return stale, missing
+
+        stale, missing = pending()
+        if not stale and not missing:
+            return 0
+        if self.conn.in_transaction:
+            self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            stale, missing = pending()
+            written = 0
+            if stale or missing:
+                where = "" if stale else " WHERE thread_key IS NULL"
+                updates = [
+                    (thread_key(row["subject"]), row["id"])
+                    for row in self.conn.execute("SELECT id, subject FROM messages" + where)
+                ]
+                self.conn.executemany("UPDATE messages SET thread_key = ? WHERE id = ?", updates)
+                written = len(updates)
+            if stale:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)",
+                    (SETTING_THREAD_KEY_VERSION, current),
+                )
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        return written
+
     # -- persons --------------------------------------------------------------
 
     def create_person(self, canonical_name: str) -> Person:
@@ -2613,6 +2699,7 @@ class Store:
         per_page: int = DEFAULT_PER_PAGE,
         list_name: str | None = None,
         include_excluded: bool = False,
+        thread: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Return ``(rows, total)`` of senders for the Senders pane (/api/senders).
 
@@ -2673,6 +2760,11 @@ class Store:
         who never posted to it (``message_count == 0``) are dropped from the
         result. An unknown ``list_name`` yields ``([], 0)``. When ``None`` (the
         default), all senders are included, zero-message ones among them.
+
+        ``thread`` (a thread key or a raw subject, normalized by
+        :func:`~mailing_list_ai_check.subjects.thread_key`) restricts the joins
+        the same way, to that thread's messages: the thread's participants, as
+        the Threads pane's detail lists them. It combines with ``list_name``.
         """
         list_filter = ""
         list_params: list[Any] = []
@@ -2684,6 +2776,9 @@ class Store:
                 return ([], 0)
             list_filter = " AND m.list_id = ?"
             list_params = [list_row["id"]]
+        if thread is not None:
+            list_filter += " AND m.thread_key = ?"
+            list_params.append(thread_key(thread))
 
         person_mix = self.conn.execute(
             "SELECT p.id AS person_id, p.canonical_name AS name, "
@@ -2790,8 +2885,8 @@ class Store:
                 entry["type"] == "address" and entry["emails"][0].lower() in SHARED_SENDER_ADDRESSES
             )
 
-        if list_name is not None:
-            # Scoped to a list: only senders who actually posted to it.
+        if list_name is not None or thread is not None:
+            # Scoped to a list or a thread: only senders who actually posted there.
             entries = [e for e in entries if e["message_count"] > 0]
 
         if not include_excluded:
@@ -3363,6 +3458,217 @@ class Store:
         address_entries = _collect("email", [a.strip().lower() for a in addresses])
 
         return {"start": start, "end": end, "persons": persons, "addresses": address_entries}
+
+    # -- dashboard: subject threads -------------------------------------------
+
+    def _list_scope(self, list_name: str | None) -> tuple[str, list[Any]] | None:
+        """``(" AND m.list_id = ?", [id])`` for ``list_name``; ``None`` if unknown.
+
+        No list gives ``("", [])``.
+        """
+        if list_name is None:
+            return ("", [])
+        row = self.conn.execute("SELECT id FROM lists WHERE name = ?", (list_name,)).fetchone()
+        if row is None:
+            return None
+        return (" AND m.list_id = ?", [row["id"]])
+
+    def thread_rows(
+        self,
+        *,
+        q: str | None = None,
+        sort: str = "recent",
+        order: str = "desc",
+        page: int = 1,
+        per_page: int = DEFAULT_PER_PAGE,
+        list_name: str | None = None,
+        include_excluded: bool = False,
+        key: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return ``(rows, total)`` of subject threads for the Threads pane (/api/threads).
+
+        A thread is every message sharing one ``messages.thread_key`` (the
+        subject with reply/forward prefixes and list tags removed, case-folded;
+        see :mod:`~mailing_list_ai_check.subjects`). Messages whose key is empty
+        belong to no thread. Threads span lists: a cross-posted subject is one
+        thread. Each entry carries:
+
+        - ``key`` — the thread key, the value of the ``thread`` message filter;
+        - ``subject`` — the normalized subject of the thread's earliest message,
+          in its original case;
+        - ``message_count``, ``label_counts``, ``too_short_count`` and
+          ``excluded_count`` — the figures :meth:`sender_rows` reports, counted
+          the same way;
+        - ``excluded_from_scoring`` — every message auto-generated;
+        - ``sender_count`` — distinct senders (a person counts once however
+          many of their addresses posted);
+        - ``lists`` — the names of the lists it appears on, sorted;
+        - ``first_date`` / ``last_date`` — its earliest and latest message date.
+
+        ``q`` is a case-insensitive substring over the subject. ``sort`` is
+        ``"recent"`` (by ``last_date``), ``"count"``, ``"ai"`` (the mix's count
+        of ``AI`` + ``Mixed`` messages, ties broken by ``message_count``
+        descending) or ``"name"`` (the subject, case-insensitive); every sort
+        ends on the subject for a stable order. ``list_name`` restricts every
+        figure to that list and drops threads absent from it; an unknown list
+        yields ``([], 0)``. Threads whose every message is auto-generated are
+        dropped unless ``include_excluded`` is true. ``key`` (a thread key or a
+        raw subject, normalized) selects that one thread alone.
+        """
+        scope = self._list_scope(list_name)
+        if scope is None:
+            return ([], 0)
+        list_filter, params = scope
+        if key is not None:
+            list_filter += " AND m.thread_key = ?"
+            params = [*params, thread_key(key)]
+        where = " WHERE m.thread_key != ''" + list_filter
+
+        entries: dict[str, dict[str, Any]] = {}
+        for row in self.conn.execute(
+            "SELECT m.thread_key AS key, s.label AS label, COUNT(m.id) AS msg_count, "
+            "COUNT(CASE WHEN e.status = 'too_short' THEN 1 END) AS too_short_count, "
+            "COUNT(CASE WHEN m.auto_generated IS NOT NULL THEN 1 END) AS excluded_count "
+            "FROM messages m "
+            "LEFT JOIN extractions e ON e.message_id = m.id "
+            "LEFT JOIN scores s ON s.extraction_id = e.id" + where + " "
+            "GROUP BY m.thread_key, s.label",
+            params,
+        ):
+            entry = entries.setdefault(
+                row["key"],
+                {
+                    "key": row["key"],
+                    "subject": row["key"],
+                    "message_count": 0,
+                    "label_counts": {},
+                    "too_short_count": 0,
+                    "excluded_count": 0,
+                    "sender_count": 0,
+                    "lists": [],
+                    "first_date": None,
+                    "last_date": None,
+                },
+            )
+            entry["message_count"] += row["msg_count"]
+            entry["too_short_count"] += row["too_short_count"]
+            entry["excluded_count"] += row["excluded_count"]
+            if row["label"] is not None:
+                entry["label_counts"][row["label"]] = row["msg_count"]
+
+        for row in self.conn.execute(
+            "SELECT m.thread_key AS key, MIN(m.date) AS first_date, MAX(m.date) AS last_date, "
+            "COUNT(DISTINCT COALESCE('p' || a.person_id, 'a' || m.address_id)) AS senders "
+            "FROM messages m LEFT JOIN addresses a ON a.id = m.address_id" + where + " "
+            "GROUP BY m.thread_key",
+            params,
+        ):
+            entry = entries[row["key"]]
+            entry["first_date"] = row["first_date"]
+            entry["last_date"] = row["last_date"]
+            entry["sender_count"] = row["senders"]
+
+        # SQLite takes a bare column from the row that supplied MIN(), so this
+        # reads the earliest message's subject (undated messages sort last).
+        for row in self.conn.execute(
+            "SELECT m.thread_key AS key, m.subject AS subject, "
+            "MIN(COALESCE(m.date, '9999')) AS first "
+            "FROM messages m" + where + " GROUP BY m.thread_key",
+            params,
+        ):
+            entries[row["key"]]["subject"] = normalize_subject(row["subject"]) or row["key"]
+
+        for row in self.conn.execute(
+            "SELECT DISTINCT m.thread_key AS key, l.name AS name "
+            "FROM messages m JOIN lists l ON l.id = m.list_id" + where + " ORDER BY l.name",
+            params,
+        ):
+            entries[row["key"]]["lists"].append(row["name"])
+
+        rows = list(entries.values())
+        for entry in rows:
+            entry["excluded_from_scoring"] = (
+                entry["message_count"] > 0 and entry["excluded_count"] == entry["message_count"]
+            )
+        if not include_excluded:
+            rows = [e for e in rows if not e["excluded_from_scoring"]]
+        if q:
+            needle = q.strip().casefold()
+            rows = [e for e in rows if needle in e["subject"].casefold() or needle in e["key"]]
+
+        # Python's sort is stable: apply the secondary key first, primary last.
+        rows.sort(key=lambda e: e["subject"].casefold())
+        descending = order != "asc"
+        if sort == "name":
+            if descending:
+                rows.reverse()
+        elif sort == "ai":
+            rows.sort(key=lambda e: e["message_count"], reverse=True)
+            rows.sort(key=lambda e: ai_count(e["label_counts"]), reverse=descending)
+        elif sort == "count":
+            rows.sort(key=lambda e: e["message_count"], reverse=descending)
+        else:  # recent
+            rows.sort(key=lambda e: e["last_date"] or "", reverse=descending)
+
+        total = len(rows)
+        per_page = max(1, min(per_page, MAX_PER_PAGE))
+        page = max(1, page)
+        offset = (page - 1) * per_page
+        return rows[offset : offset + per_page], total
+
+    def thread_timelines(
+        self, *, keys: Sequence[str], list_name: str | None = None
+    ) -> dict[str, Any]:
+        """Slim per-thread message timelines (for ``GET /api/threads/timelines``).
+
+        The thread counterpart of :meth:`sender_timelines`, with the same point
+        shape, ordering, ``undated`` count and shared x-domain (the whole list
+        or corpus). Each requested key is normalized with
+        :func:`~mailing_list_ai_check.subjects.thread_key`, so a raw subject
+        names its thread too, and the result is keyed by the normalized key:
+        ``{"start": s, "end": e, "threads": {key: {"points": [...],
+        "undated": u}}}``. An unknown ``list_name`` yields an empty map and a
+        null domain.
+        """
+        scope = self._list_scope(list_name)
+        if scope is None:
+            return {"start": None, "end": None, "threads": {}}
+        list_filter, list_params = scope
+
+        domain = self.conn.execute(
+            "SELECT MIN(m.date) AS lo, MAX(m.date) AS hi FROM messages m "
+            "WHERE m.date IS NOT NULL" + list_filter,
+            list_params,
+        ).fetchone()
+        normalized = list(dict.fromkeys(thread_key(k) for k in keys))
+        entries: dict[str, dict[str, Any]] = {k: {"points": [], "undated": 0} for k in normalized}
+        if normalized:
+            marks = ",".join("?" for _ in normalized)
+            for row in self.conn.execute(
+                "SELECT m.thread_key AS key, m.id AS id, m.date AS date, "
+                "e.status AS status, s.label AS label "
+                "FROM messages m "
+                "LEFT JOIN extractions e ON e.message_id = m.id "
+                "LEFT JOIN scores s ON s.extraction_id = e.id "
+                f"WHERE m.thread_key IN ({marks}){list_filter} ORDER BY m.date, m.id",
+                [*normalized, *list_params],
+            ):
+                entry = entries[row["key"]]
+                t = _epoch_seconds(row["date"])
+                if t is None:
+                    entry["undated"] += 1
+                    continue
+                bucket = (
+                    3
+                    if row["status"] == "too_short"
+                    else _TIMELINE_LABEL_BUCKETS.get(row["label"], 4)
+                )
+                entry["points"].append([row["id"], t, bucket])
+        return {
+            "start": _epoch_seconds(domain["lo"]),
+            "end": _epoch_seconds(domain["hi"]),
+            "threads": entries,
+        }
 
     # -- dashboard: list thread graph ------------------------------------------
 

@@ -37,6 +37,19 @@ code blocks, no release section appears before the first `## [` header.
 
 No 1.1.0 release exists: the version went from 1.0.5 to 1.2.0.
 
+## [1.26.0] - 2026-12-17
+
+Summary: Add a Threads pane that groups messages by subject, ignoring reply and forward prefixes and list tags, with per-thread statistics and a thread filter.
+
+- Migration 020 adds `messages.thread_key`, the subject with `Re:`/`Fwd:`-style prefixes (including localized and counted forms) and leading bracketed tags removed, case-folded, with an index on `(thread_key, list_id)`.
+- The key is computed on insert and on import, and on every open the store fills missing keys and recomputes all of them when `THREAD_KEY_VERSION` changes.
+- New `GET /api/threads` endpoint: one entry per thread with message count, detection mix, sender count, lists and first/last dates, searchable, sortable by recency, count, name or AI share, and scoped by `list`.
+- New `GET /api/threads/timelines` endpoint serving per-thread rug points in the shape of `GET /api/senders/timelines`.
+- New `thread` message filter accepted by every filtered endpoint, matching a thread key or a raw subject.
+- `GET /api/senders` accepts `thread`, restricting the counts to that thread and listing its participants.
+- The lower-right pane has Senders and Threads tabs; the Threads tab lists threads with a history rug and mix bar per row, and a selected thread shows its lists, dates, posts, senders, timeline, detection mix and participants.
+- The messages pane shows an active thread filter as a removable chip.
+
 ## [1.25.0] - 2026-11-17
 
 Summary: Adopt extraction generation 10 from email-reply-extractor 1.6.0 without the optional stage-2 evidence arguments.

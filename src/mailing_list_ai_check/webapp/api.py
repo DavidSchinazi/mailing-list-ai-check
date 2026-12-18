@@ -95,6 +95,8 @@ _MAX_Q_LEN = 200
 _MAX_EMAIL_LEN = 320
 _MAX_LIST_NAME_LEN = 255
 _MAX_LABEL_LEN = 64
+#: Longest accepted thread key or subject (the ``thread`` filter).
+_MAX_THREAD_LEN = 2000
 
 
 class _DbIdConverter(IntegerConverter):
@@ -134,6 +136,8 @@ _DEFAULT_SENDER_PER_PAGE = 60
 #: Sort keys the Senders pane accepts, mapped to their default sort direction
 #: (used when the request omits ``order``).
 _SENDER_SORTS = {"count": "desc", "name": "asc", "ai": "desc"}
+#: Sort keys the Threads pane accepts, mapped to their default sort direction.
+_THREAD_SORTS = {"recent": "desc", "count": "desc", "name": "asc", "ai": "desc"}
 
 
 # --- errors -------------------------------------------------------------------
@@ -323,6 +327,7 @@ def parse_filters(args: Any) -> MessageFilters:
         has_score=_parse_bool("has_score", args.get("has_score")),
         cpm_min=cpm_min,
         cpm_max=cpm_max,
+        thread=_parse_text("thread", args.get("thread"), _MAX_THREAD_LEN),
         page=page,
         per_page=per_page,
         sort=sort,
@@ -1822,6 +1827,10 @@ def list_senders() -> Any:
     ``SHARED_SENDER_ADDRESSES``; the pane's "Show all" switch sets it true). Bad
     input yields a 400 like :func:`parse_filters`.
 
+    ``thread`` (a thread key, see ``GET /threads``) restricts the counts to
+    that thread's messages and drops senders who did not post in it — the
+    thread's participants. It combines with ``list``.
+
     Each entry reports ``excluded_count``, ``excluded_from_scoring`` and
     ``shared_address`` so the pane can mark such senders when they are shown.
 
@@ -1834,6 +1843,7 @@ def list_senders() -> Any:
 
     q = _parse_text("q", args.get("q"), _MAX_Q_LEN)
     list_name = _parse_text("list", args.get("list"), _MAX_LIST_NAME_LEN)
+    thread = _parse_text("thread", args.get("thread"), _MAX_THREAD_LEN)
 
     sort = args.get("sort", "count")
     if sort not in _SENDER_SORTS:
@@ -1867,6 +1877,7 @@ def list_senders() -> Any:
         per_page=per_page,
         list_name=list_name,
         include_excluded=include_excluded,
+        thread=thread,
     )
     return jsonify(
         {
@@ -1877,9 +1888,108 @@ def list_senders() -> Any:
             "sort": sort,
             "order": order,
             "list": list_name,
+            "thread": thread,
             "include_excluded": include_excluded,
         }
     )
+
+
+@api_bp.get("/threads")
+def list_threads() -> Any:
+    """One entry per subject thread (see :meth:`Store.thread_rows`).
+
+    A thread groups the messages whose subjects match once reply/forward
+    prefixes (``Re:``, ``Fwd:`` and localized forms) and bracketed list tags are
+    removed, compared case-insensitively. Each entry's ``key`` is the value the
+    ``thread`` message filter takes.
+
+    Query params (all optional): ``q`` (case-insensitive substring over the
+    subject), ``list`` (restrict to threads on that list, with counts scoped to
+    it), ``sort`` (``recent`` default — by latest message — ``count``,
+    ``name`` or ``ai``), ``order`` (defaults to the natural direction of the
+    sort: ``asc`` for name, ``desc`` otherwise), ``page`` (default 1),
+    ``per_page`` (default 60, clamped to ``MAX_PER_PAGE``) and
+    ``include_excluded`` (boolean, default false — when false, threads whose
+    every message is auto-generated are omitted) and ``key`` (one thread key:
+    that thread alone, or no entry). Bad input is a 400.
+    """
+    args = request.args
+
+    q = _parse_text("q", args.get("q"), _MAX_Q_LEN)
+    list_name = _parse_text("list", args.get("list"), _MAX_LIST_NAME_LEN)
+    key = _parse_text("key", args.get("key"), _MAX_THREAD_LEN)
+
+    sort = args.get("sort", "recent")
+    if sort not in _THREAD_SORTS:
+        raise ApiError(f"sort must be one of {sorted(_THREAD_SORTS)}")
+
+    order = args.get("order")
+    if order is None or order == "":
+        order = _THREAD_SORTS[sort]
+    else:
+        order = order.lower()
+        if order not in ("asc", "desc"):
+            raise ApiError("order must be 'asc' or 'desc'")
+
+    page = _parse_page(args.get("page"))
+
+    per_page = _parse_int("per_page", args.get("per_page"))
+    if per_page is None:
+        per_page = _DEFAULT_SENDER_PER_PAGE
+    elif per_page < 1:
+        raise ApiError("per_page must be >= 1")
+    else:
+        per_page = min(per_page, MAX_PER_PAGE)
+
+    include_excluded = _parse_bool("include_excluded", args.get("include_excluded")) or False
+
+    rows, total = get_store().thread_rows(
+        q=q,
+        sort=sort,
+        order=order,
+        page=page,
+        per_page=per_page,
+        list_name=list_name,
+        include_excluded=include_excluded,
+        key=key,
+    )
+    return jsonify(
+        {
+            "threads": rows,
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "sort": sort,
+            "order": order,
+            "list": list_name,
+            "include_excluded": include_excluded,
+        }
+    )
+
+
+@api_bp.get("/threads/timelines")
+def thread_timelines() -> Any:
+    """Slim per-thread message timelines for the Threads pane's rug plots.
+
+    Query params: ``key`` (a thread key; repeat it for several, at least one
+    and at most ``MAX_PER_PAGE``) and an optional ``list`` restricting points
+    and domain to that list. Returns ``{"start": s, "end": e, "buckets":
+    [...], "threads": {key: {"points": [[id, t, bucket], ...], "undated": u}},
+    "list": …}`` — the point shape of ``GET /senders/timelines`` (see
+    :meth:`Store.thread_timelines`).
+    """
+    args = request.args
+    keys = [k for k in args.getlist("key") if k.strip()]
+    if not keys:
+        raise ApiError("pass at least one 'key'")
+    if len(keys) > MAX_PER_PAGE:
+        raise ApiError(f"at most {MAX_PER_PAGE} threads per request")
+    for key in keys:
+        _parse_text("key", key, _MAX_THREAD_LEN)
+    list_name = _parse_text("list", args.get("list"), _MAX_LIST_NAME_LEN)
+
+    result = get_store().thread_timelines(keys=keys, list_name=list_name)
+    return jsonify({**result, "buckets": list(TIMELINE_BUCKETS), "list": list_name})
 
 
 @api_bp.get("/senders/reply-rugs")

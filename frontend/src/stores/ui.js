@@ -1,11 +1,13 @@
 // Small UI-preference store: "anonymous mode" (hides sender-identifying UI),
 // the draggable pane split percentages (topPct / leftPct), the table row
-// density, and the Senders pane's "Show all" switch. All are persisted to
+// density, the Senders and Threads panes' "Show all" switches, and which of
+// those two panes fills the lower-right slot (sideTab). All are persisted to
 // localStorage so the choices survive reloads.
 //
 // The first three are display-only. showAllSenders is the exception: it is a
 // preference in the same sense, but the filtering happens server-side (it sets
-// GET /api/senders?include_excluded), so changing it must refetch the pane.
+// GET /api/senders?include_excluded), so changing it must refetch the pane;
+// showAllThreads does the same for GET /api/threads.
 
 import { defineStore } from 'pinia'
 
@@ -14,6 +16,8 @@ const SHOW_ALL_SENDERS_KEY = 'mail-ai:showAllSenders'
 const TOP_KEY = 'mail-ai:topPct'
 const LEFT_KEY = 'mail-ai:leftPct'
 const DENSITY_KEY = 'mail-ai:density'
+const SHOW_ALL_THREADS_KEY = 'mail-ai:showAllThreads'
+const SIDE_TAB_KEY = 'mail-ai:sideTab'
 
 // Clamp bounds for the pane splits (percent of the content / lower-row box).
 const TOP_MIN = 18
@@ -54,6 +58,14 @@ function loadDensity() {
   }
 }
 
+function loadSideTab() {
+  try {
+    return localStorage.getItem(SIDE_TAB_KEY) === 'threads' ? 'threads' : 'senders'
+  } catch {
+    return 'senders'
+  }
+}
+
 function persist(key, value) {
   try {
     localStorage.setItem(key, String(value))
@@ -70,6 +82,9 @@ export const useUiStore = defineStore('ui', {
     density: loadDensity(),
     // Off by default: senders who can never be scored are hidden until asked for.
     showAllSenders: loadBool(SHOW_ALL_SENDERS_KEY),
+    showAllThreads: loadBool(SHOW_ALL_THREADS_KEY),
+    // The pane in the lower-right slot: 'senders' or 'threads'.
+    sideTab: loadSideTab(),
   }),
 
   actions: {
@@ -81,6 +96,16 @@ export const useUiStore = defineStore('ui', {
     setShowAllSenders(value) {
       this.showAllSenders = !!value
       persist(SHOW_ALL_SENDERS_KEY, this.showAllSenders)
+    },
+
+    setShowAllThreads(value) {
+      this.showAllThreads = !!value
+      persist(SHOW_ALL_THREADS_KEY, this.showAllThreads)
+    },
+
+    setSideTab(value) {
+      this.sideTab = value === 'threads' ? 'threads' : 'senders'
+      persist(SIDE_TAB_KEY, this.sideTab)
     },
 
     setTopPct(value) {

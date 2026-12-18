@@ -28,6 +28,7 @@ import { useFiltersStore } from '../stores/filters'
 import { useUiStore } from '../stores/ui'
 import MixBar from './MixBar.vue'
 import MixSummary from './MixSummary.vue'
+import SideTabs from './SideTabs.vue'
 import TimelineRug from './TimelineRug.vue'
 
 const filters = useFiltersStore()
@@ -567,8 +568,8 @@ async function assignToExisting(row) {
 <template>
   <div class="card">
     <div class="pane-header">
-      <span class="pane-title">Senders</span>
-      <span class="pane-subtitle">{{ paneSub }}</span>
+      <SideTabs />
+      <span class="pane-subtitle" :title="paneSub">{{ paneSub }}</span>
       <label
         v-if="!detailMode"
         class="show-all"
@@ -797,6 +798,13 @@ async function assignToExisting(row) {
 <style scoped>
 .mono {
   font-family: var(--mono);
+}
+/* The tabs leave less room in the header: keep the subtitle to one line. */
+.pane-subtitle {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 /* --- sender detail mode --- */

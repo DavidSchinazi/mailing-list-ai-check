@@ -3,20 +3,25 @@
 //
 // Fills the viewport below the 40px header. The messages pane takes a draggable
 // share of the height (ui.topPct); below a 12px row-resize handle sit the
-// lists pane (draggable width ui.leftPct) and the senders pane (flex 1),
-// separated by a 12px col-resize handle. Only the pane bodies scroll.
+// lists pane (draggable width ui.leftPct) and the senders or threads pane
+// (flex 1, chosen by ui.sideTab), separated by a 12px col-resize handle. Only
+// the pane bodies scroll. Setting a thread filter brings the threads pane
+// forward; setting a sender filter brings the senders pane forward.
 //
 // The drawer is driven by the route: `/messages/:id` opens it on that message.
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { useUiStore } from '../stores/ui'
 import MessagesPane from '../components/MessagesPane.vue'
 import ListsPane from '../components/ListsPane.vue'
 import SendersPane from '../components/SendersPane.vue'
+import ThreadsPane from '../components/ThreadsPane.vue'
+import { useFiltersStore } from '../stores/filters'
 import DetailDrawer from '../components/DetailDrawer.vue'
 
 const ui = useUiStore()
+const filters = useFiltersStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -56,6 +61,24 @@ function startDrag(event, axis) {
   window.addEventListener('pointerup', up)
 }
 
+// A newly set filter shows the pane that details it. A participant click in
+// the thread detail sets a sender filter while the thread filter stays, so only
+// the thread filter's own arrival switches to threads.
+watch(
+  () => filters.thread,
+  (val) => {
+    if (val) ui.setSideTab('threads')
+  },
+  { immediate: true },
+)
+watch(
+  () => [filters.person, filters.address],
+  ([person, address]) => {
+    if ((person || address) && !filters.thread) ui.setSideTab('senders')
+  },
+  { immediate: true },
+)
+
 // --- drawer wiring ---
 const drawerId = computed(() => {
   const raw = route.params.id
@@ -93,7 +116,8 @@ function closeDrawer() {
         <template v-if="!ui.anonymous">
           <div class="drag-handle-col" @pointerdown="(e) => startDrag(e, 'col')"></div>
           <div class="pane-slot" style="flex: 1 1 auto;">
-            <SendersPane />
+            <ThreadsPane v-if="ui.sideTab === 'threads'" />
+            <SendersPane v-else />
           </div>
         </template>
       </div>

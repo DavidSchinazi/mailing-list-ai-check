@@ -54,6 +54,7 @@ from typing import Any
 
 from . import __version__
 from .codec import CodecError, compressed_path, open_read_text, open_write_text
+from .subjects import thread_key
 from email_reply_extractor import EXTRACTION_VERSION
 from .store import (
     EXTRACTION_STATUSES,
@@ -927,8 +928,9 @@ class _Importer:
         cur = self.conn.execute(
             "INSERT INTO messages("
             "message_id, list_id, address_id, subject, date, in_reply_to, raw_body, uid, "
-            "fetched_at, raw_html, pipeline_version, auto_generated, from_name, raw_headers"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "fetched_at, raw_html, pipeline_version, auto_generated, from_name, raw_headers, "
+            "thread_key"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(list_id, message_id) DO NOTHING",
             (
                 record["message_id"],
@@ -946,6 +948,8 @@ class _Importer:
                 record.get("auto_generated"),
                 record.get("from_name"),
                 _decode_raw_headers(record, lineno),
+                # Derived, never carried in the file.
+                thread_key(record.get("subject")),
             ),
         )
 

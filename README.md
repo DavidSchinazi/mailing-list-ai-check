@@ -9,8 +9,8 @@ AI-detection API). A Flask + Vue web dashboard reads the results.
 
 ![The dashboard with no filter applied](docs/images/dashboard.png)
 
-The dashboard is one screen: the messages pane across the top, the lists and
-senders panes below, and a message drawer over them.
+The dashboard is one screen: the messages pane across the top, the lists pane
+and the senders or threads pane below, and a message drawer over them.
 
 ### Limitations
 
@@ -289,11 +289,21 @@ shareable link.
   whose mail is all auto-generated, and so never scored, and shared addresses
   that carry mail written by many people (`noreply@ietf.org`, the datatracker).
   A shared address's messages are still scored and counted elsewhere.
+- **Threads** (lower right, the second tab beside Senders) — one row per
+  subject thread: the messages whose subjects are equal once reply and forward
+  prefixes (`Re:`, `Fwd:`, `FW:` and localized forms such as `AW:`, `SV:` and
+  `TR:`) and leading bracketed list tags (`[Web-bot-auth]`) are removed,
+  compared case-insensitively. Each row shows the subject, the number of
+  distinct senders, the message count, the date of the latest message and the
+  aggregate detection mix; the table is searchable and sortable by subject,
+  volume, recency or AI share. Threads whose mail is all auto-generated are
+  omitted unless "Show all" is on. A thread spans lists: a cross-posted
+  subject is one thread.
 
 With a list in the filter, the lists pane becomes that list's statistics —
 message and scored counts, the detection mix, a timeline of the list's whole
-history, and a thread chart — and the senders pane narrows to the senders who
-posted to it. Timelines adapt to volume: each message is an individual bar
+history, and a thread chart — and the senders and threads panes narrow to the
+senders and threads on it. Timelines adapt to volume: each message is an individual bar
 while every time bin holds one, and where messages outnumber the pixels the
 bins become columns, height scaling with the bin's count and color stacking
 its detection mix; clicking a column filters the messages table to its date
@@ -306,6 +316,14 @@ posts, detection mix, and per-list activity with two rugs — the messages this
 sender's replies point at, and other senders' replies to this sender.
 
 ![The dashboard filtered to one sender](docs/images/dashboard-sender.png)
+
+Clicking a thread puts it in the filter (`thread=<key>` in the URL): the
+messages table shows that thread's messages, and the threads pane becomes the
+thread's profile — the lists it appears on, its first and last dates, posts,
+senders, a timeline and the detection mix, and a participants table with each
+sender's message count and detection mix. Clicking a participant adds that
+sender to the filter, which narrows the messages table to that sender's posts
+in the thread.
 
 The message drawer, opened from any row and deep-linked at `/messages/<id>`,
 shows the message metadata and reply-timing band, the analysis card (the Pangram
